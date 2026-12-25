@@ -15,7 +15,7 @@ export function ghAsset(name: string) {
   return {
     name,
     size: 100,
-    browser_download_url: `https://github.com/portaldots/PortalDots/releases/download/x/${name}`,
+    browser_download_url: `https://github.com/portaldots/PortalDots/releases/download/v0.0.0/${name}`,
   };
 }
 

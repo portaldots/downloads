@@ -218,8 +218,92 @@ describe('キャッシュと GitHub 障害時の挙動', () => {
 
     const h2 = harness(pages);
     h2.deps.kv = kv;
-    h2.setNow(1_000_000 + 10 * 60_000);
+    h2.setNow(1_000_000 + 35 * 60_000);
     h2.setFail(true);
     expect((await getAllReleases(h2.deps, 6)).map((r) => r.version)).toEqual(['6.0.0']);
+  });
+
+  it('KV が 30 分以内なら利用者リクエストは GitHub API を叩かない(Cron 主導)', async () => {
+    const kvMap = new Map<string, string>();
+    const kv: KvStore = {
+      async get(key) { return kvMap.get(key) ?? null; },
+      async put(key, value) { kvMap.set(key, value); },
+    };
+    const h1 = harness(pages);
+    h1.deps.kv = kv;
+    await refreshCandidates(h1.deps);
+    expect(h1.calls).toHaveLength(1);
+
+    const h2 = harness(pages);
+    h2.deps.kv = kv;
+    h2.setNow(1_000_000 + 25 * 60_000);
+    expect((await getAllReleases(h2.deps, 6)).map((r) => r.version)).toEqual(['6.0.0']);
+    expect(h2.calls).toHaveLength(0);
+  });
+
+  it('403 レート制限の x-ratelimit-reset を尊重し、リセット時刻まで再試行しない', async () => {
+    const h = harness(pages);
+    await getAllReleases(h.deps, 6);
+    h.setNow(1_000_000 + 121_000);
+    const resetSec = Math.floor((1_000_000 + 121_000) / 1000) + 120;
+    h.deps.fetchFn = (async (input: string, init?: RequestInit) => {
+      h.calls.push({ url: String(input), headers: (init?.headers ?? {}) as Record<string, string> });
+      return new Response('rate limit', {
+        status: 403,
+        headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(resetSec) },
+      });
+    }) as unknown as typeof fetch;
+
+    expect((await getAllReleases(h.deps, 6)).map((r) => r.version)).toEqual(['6.0.0']);
+    expect(h.calls).toHaveLength(2);
+    // 60秒後(リセット時刻前)は再試行しない
+    h.setNow(1_000_000 + 121_000 + 60_000);
+    expect((await getAllReleases(h.deps, 6)).map((r) => r.version)).toEqual(['6.0.0']);
+    expect(h.calls).toHaveLength(2);
+    // リセット時刻経過後は再試行する
+    h.setNow(resetSec * 1000 + 2000);
+    expect((await getAllReleases(h.deps, 6)).map((r) => r.version)).toEqual(['6.0.0']);
+    expect(h.calls).toHaveLength(3);
+  });
+
+  it('前回 1 件以上あり今回 0 件なら空配列で上書きせず前回データを保持する', async () => {
+    const h = harness(pages);
+    await getAllReleases(h.deps, 6);
+    h.setNow(1_000_000 + 121_000);
+    h.deps.fetchFn = (async () => new Response('[]', { status: 200 })) as unknown as typeof fetch;
+    expect((await getAllReleases(h.deps, 6)).map((r) => r.version)).toEqual(['6.0.0']);
+  });
+
+  it('KV の要素が破損していても 500 にせず破棄して再取得する', async () => {
+    const kvMap = new Map<string, string>([
+      ['candidates:v3', JSON.stringify({ candidates: [null, {}], fetchedAt: 1_000_000 })],
+    ]);
+    const kv: KvStore = {
+      async get(key) { return kvMap.get(key) ?? null; },
+      async put(key, value) { kvMap.set(key, value); },
+    };
+    const h = harness(pages);
+    h.deps.kv = kv;
+    expect((await getAllReleases(h.deps, 6)).map((r) => r.version)).toEqual(['6.0.0']);
+  });
+
+  it('draft リリースおよび PortalDots*.zip 以外の単独成果物は除外する', async () => {
+    const h = harness([
+      [
+        { ...ghRelease('v6.2.0', [ghAsset('PortalDots.zip')]), draft: true },
+        ghRelease('v6.1.0', [ghAsset('manifest.json')]),
+        ghRelease('v6.0.0', [ghAsset('PortalDots.zip')]),
+      ],
+    ]);
+    expect((await getAllReleases(h.deps, 6)).map((r) => r.version)).toEqual(['6.0.0']);
+  });
+
+  it('Cron 向け throwOnError では失敗時に古いキャッシュを残しつつ例外を投げる', async () => {
+    const h = harness(pages);
+    await refreshCandidates(h.deps);
+    h.setNow(1_000_000 + 121_000);
+    h.setFail(true);
+    await expect(refreshCandidates(h.deps, { throwOnError: true })).rejects.toThrow();
+    expect((await getAllReleases(h.deps, 6)).map((r) => r.version)).toEqual(['6.0.0']);
   });
 });

@@ -121,11 +121,26 @@ async function route(request: Request, deps: Deps): Promise<Response> {
 
 export async function handleRequest(request: Request, deps: Deps): Promise<Response> {
   let response: Response;
-  if (request.method !== 'GET' && request.method !== 'HEAD') {
-    response = new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
-  } else {
-    response = await route(request, deps);
-    if (request.method === 'HEAD') response = new Response(null, response);
+  try {
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      response = new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
+    } else {
+      response = await route(request, deps);
+      if (request.method === 'HEAD') response = new Response(null, response);
+    }
+  } catch (e) {
+    console.error('unexpected error in releases worker', e);
+    const path = new URL(request.url).pathname.replace(/\/+$/, '') || '/';
+    if (path === '/releases/latest.json') {
+      response = json({});
+    } else if (path === '/releases.json') {
+      response = json([]);
+    } else {
+      response = new Response('Internal Server Error', {
+        status: 500,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      });
+    }
   }
   const headers = new Headers(response.headers);
   headers.set('Access-Control-Allow-Origin', '*');
@@ -148,6 +163,7 @@ export default {
     return handleRequest(request, makeDeps(env, ctx));
   },
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    await refreshCandidates(makeDeps(env, ctx));
+    // 失敗時に Cron 実行履歴から異常検知できるよう throwOnError を有効にする(古い KV キャッシュは保持される)
+    await refreshCandidates(makeDeps(env, ctx), { throwOnError: true });
   },
 } satisfies ExportedHandler<Env>;
