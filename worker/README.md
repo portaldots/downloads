@@ -15,7 +15,13 @@
 
 全レスポンスに `Access-Control-Allow-Origin: *` と `X-Robots-Tag: noindex` を付けます。
 
-GitHub Releases API は 100 件ずつ最大 10 ページ取得し、`PortalDots.zip` という名前の成果物を選びます(成果物が 1 つだけの旧リリースはその成果物を使います)。結果は Cache API に 120 秒保持します。GitHub への取得が失敗したときは、期限切れでもキャッシュがあればそれを返し、なければ空配列を返します(失敗はキャッシュしません)。
+## キャッシュと障害時の動作
+
+- GitHub Releases API を 100 件ずつ最大 10 ページ取得し、`draft` でないリリースから `PortalDots.zip`（単独成果物の旧リリースは `PortalDots*.zip` かつ正規の GitHub リリース URL のみ）を選びます。
+- 取得結果は **Workers KV (`RELEASES_KV`)** と **Cache API** の 2 層に保持します。
+- 通常更新は **Cron Trigger（5 分間隔 `*/5 * * * *`）** が行い、1 ページ完結時は `If-None-Match`（ETag）で条件付き取得します。利用者のリクエストは KV キャッシュが 30 分以内ならそのまま返すため、アクセス集中時も GitHub API と KV 書き込み回数（無料枠 1,000 writes/日）を抑えます。新しい GitHub リリースの反映は通常 10 分以内です（公開手順では `latest.json` の版番号を確認してから次へ進みます）。
+- GitHub 取得が失敗（403 レート制限・429・5xx・8 秒タイムアウト・前回 1 件以上からの 0 件応答など）した場合は、Cache API または KV に残っている直前の成功データを返します。403/429 時は `Retry-After` / `X-RateLimit-Reset`（ヘッダー未指定時は 60 秒）を尊重し、認証ありかつ 5 分超の待機のみ KV (`backoff:v3`) で全拠点に共有します（未認証時の上限は送信元 IP 単位のため拠点内 Cache API のみ）。Cron 実行時は取得失敗または KV 書き込み失敗で例外終了し、待機による見送り時は警告ログを出して 1 時間超で例外終了します。
+- **本番では `GITHUB_TOKEN` の登録を必須とする**: 未認証の GitHub API は共有 IP 枠（60 回/時）の影響を受け、未認証時の 304 はレート制限対象外になりません。本番運用では権限なしの読み取り専用 fine-grained token を `GITHUB_TOKEN` Secret に登録し、期限切れ前に更新してください（401 になると Cron がエラーになるため、Cloudflare の Workers Logs で確認できます）。
 
 ## ローカルで確認する
 
@@ -23,92 +29,48 @@ Node.js 20 以上が必要です。
 
 ```bash
 cd worker
-npm install
+npm ci
 npm test
 npm run typecheck
 npm run dev      # http://127.0.0.1:8787 で起動
 ```
 
-認証なしの GitHub API は 1 時間 60 回までのため、ローカルで多く試すときは `worker/.dev.vars` に読み取り専用の token を書くと使われます(`.gitignore` 済み)。
+### 旧 PHP 版との比較（ローカル環境向け）
 
-```
-GITHUB_TOKEN=github_pat_xxxxx
-```
-
-### 旧サーバーとの比較
-
-`wrangler dev` を起動した状態で、旧サーバーと同じリクエストを送って結果を比べます。
+本番の旧 PHP 版（`https://releases.portaldots.com`）は未認証の GitHub API（60 回/時・共有 IP）を `(major_version, includes_prerelease)` ごとに 120 秒キャッシュで呼ぶため、`compare.sh` を本番 URL に対して実行すると 1 回で最大 10 キー分の未認証 API 呼び出しが発生し、本番のレート制限を圧迫します。本番 URL に `compare.sh` を当てず、手元のローカル PHP 版などに対して使ってください。
 
 ```bash
-scripts/compare.sh https://releases.portaldots.com http://127.0.0.1:8787
+scripts/compare.sh http://127.0.0.1:8000 http://127.0.0.1:8787
 ```
 
-HTTP ステータス、リダイレクト先、CORS と noindex のヘッダー、JSON の中身(キー順は無視)、HTML を比較し、差があれば `DIFF` として表示して終了コード 1 を返します。旧サーバーが古いコードのまま動いている間は、次の差が出ます。
+想定される差分は次の 3 種類のみです（本番の PHP 版が一時的に GitHub のレート制限に達している場合を除く）。
 
-- `https://github.com/portal-dots/...` と `https://github.com/portaldots/...`(旧サーバーは古い組織名を参照している)
-- `PortalDots-1.0.zip` や `PortalDots-latest.zip` など不正なバージョンで、旧サーバーは 302、新しい実装は 404
-- v6 の成果物がある場合、旧サーバーは 500、新しい実装は正しく処理
+- リダイレクト先組織名の正規化（`github.com/portal-dots/...` → `github.com/portaldots/...`）
+- 存在しないメジャーバージョンの `/downloads/latest.zip` が `500` から `404` へ改善
+- SemVer ではない `/downloads/PortalDots-{version}.zip` が `302` から `404` へ改善
 
-## デプロイ
+## デプロイと本番切り替え
 
-Cloudflare へのログインやデプロイは、アカウントの持ち主が行います。
-
-1. ログインします。
-
+1. **事前準備**: `portaldots.com` ゾーンを Cloudflare DNS へ移行し、既存の全レコード（`www`、`docs`、`demo`、`releases`、メール用の `MX` / `TXT`）を欠落なく引き継ぎます。切り替え 24 時間以上前に `releases.portaldots.com` の TTL を 300 秒程度に下げておくと切り戻しが速くなります。
+2. KV Namespace を作成し、`wrangler.toml` の `[[kv_namespaces]]` の `id` に設定します。
    ```bash
-   cd worker
-   npx wrangler login
+   npx wrangler kv namespace create RELEASES_KV
    ```
-
-2. GitHub の読み取り専用 token を Secret に登録します。公開リポジトリの読み取りだけで足りるので、権限を何も付けない fine-grained personal access token で構いません。
-
+3. 本番では権限なし（公開リポジトリ読み取りのみ）の fine-grained token を Secret に登録します。
    ```bash
    npx wrangler secret put GITHUB_TOKEN
    ```
-
-   Secret を登録する前に `wrangler deploy` すると Worker が作られるので、先に登録したい場合は一度 `npx wrangler deploy` してから実行してください。
-
-3. まず `workers.dev` で確認します。
-
-   ```bash
-   npx wrangler deploy
-   scripts/compare.sh https://releases.portaldots.com https://portaldots-releases.<アカウント名>.workers.dev
-   ```
-
-   `workers.dev` では Cache API が効かないため、この確認中は毎回 GitHub に取りに行きます。Token を登録していても、連続して叩きすぎないでください。
-
-## `releases.portaldots.com` を Route 53 から Workers へ向ける
-
-Workers のカスタムドメインにするには、`portaldots.com` のゾーンが Cloudflare 上にある必要があります。DNS は現在 Route 53 なので、次のどちらかを選びます。
-
-### A. ゾーンごと Cloudflare に移す
-
-1. Cloudflare に `portaldots.com` を追加し、Route 53 の既存レコードがすべて取り込まれていることを確認します(MX、TXT、他のサブドメインを漏らさない)。
-2. ドメインレジストラで、ネームサーバーを Cloudflare の指定するものに変更します。
-3. 反映後、`wrangler.toml` の `routes` のコメントを外してデプロイします。
-
-   ```toml
-   routes = [
-     { pattern = "releases.portaldots.com", custom_domain = true }
-   ]
-   ```
-
-   `custom_domain = true` にすると、Cloudflare が `releases` の DNS レコードと証明書を自動で作ります。旧サーバーを指す既存の `releases` レコードがあると作成に失敗するので、先に削除します。
-
-### B. ゾーンは Route 53 のまま、`releases` だけ Cloudflare に委任する
-
-Workers のカスタムドメインはゾーンが Cloudflare 上にあることが前提なので、この方法には Cloudflare のパートナー向け CNAME セットアップが要ります。通常は A を使います。
-
-### 切り替え前の確認
-
-DNS を切り替える前に、`workers.dev` の URL に対して `scripts/compare.sh` を実行し、差分が上記の想定内であることを確認します。Route 53 の TTL を事前に 60 秒程度まで下げておくと、切り戻しが速くなります。
+4. **事前検証（切り替え前に旧サーバーを止めずに実施）**:
+   - `portaldots.com` ゾーンで **Bot Fight Mode を無効** にします（有効にするとレンタルサーバーの PHP/Guzzle からの API リクエストがチャレンジで失敗する場合があります）。
+   - 先に検証用サブドメイン（例: `releases-cf.portaldots.com`）に旧サーバーと同じ A/AAAA を仮登録したうえで、`wrangler.toml` に検証用サブドメインを一時追加して `npm run deploy` を実行し（Version ID を控える）、既存レコードとの置き換え可否と証明書発行を確認します。
+   - `GITHUB_TOKEN` 登録後、Cron が KV（`candidates:v3`）を更新したこと（`npx wrangler kv key get candidates:v3 --binding RELEASES_KV --remote` の `fetchedAt` がトークン登録時刻より新しく、Workers Logs で Cron が成功していること）を確認したあと、`https://releases-cf.portaldots.com` の代表エンドポイント（`/releases/latest.json?major_version=5`・`major_version=4`・`/downloads/latest.zip?major_version=5`・`/releases?current_major_version=4`）を単発で確認します（本番の旧サーバーへ `compare.sh` でまとめてアクセスしないこと）。
+   - レンタルサーバー上の PHP（または同等環境）から `https://releases-cf.portaldots.com/releases/latest.json?major_version=5` を取得し、Cloudflare 経由の応答が 200 JSON であることを確認します。
+5. **本番切り替え**:
+   - `wrangler.toml` で `workers_dev = false`、`preview_urls = false`、`routes = [{ pattern = "releases.portaldots.com", custom_domain = true }]` を設定してデプロイします（手順 4 の検証で既存 A/AAAA の事前削除が必要だった場合のみ、削除と同時にデプロイして空白時間を最小化します）。
+   - 切り替え直後に `https://releases.portaldots.com/releases/latest.json?major_version=5` とレンタルサーバーからの取得を再度確認します。検証用サブドメインのカスタムドメインは確認後に削除します。
 
 ## 切り戻し
 
-1. Cloudflare 側で `releases` のカスタムドメインを削除する(または `routes` を消して再デプロイする)。
-2. DNS を旧サーバーの向き先に戻す。A の場合は、旧サーバーの IP アドレスまたは CNAME を `releases` レコードとして追加し直します。切り替え前に旧サーバーの値を控えておきます。
-3. 旧サーバー(PHP 版)は切り替え後もしばらく停止せずに残します。
-
-## Secret
-
-`GITHUB_TOKEN` は Secret にだけ置き、`wrangler.toml` やコードには書きません。Token を変えるときは `npx wrangler secret put GITHUB_TOKEN` をもう一度実行します。
+1. `wrangler.toml` の `routes` を外して再デプロイ（または Cloudflare 管理画面でカスタムドメインを削除）。
+2. DNS の `releases.portaldots.com` を旧コアサーバー（A: `163.44.176.12`、AAAA: `2400:8500:1301:162::12:1`、DNS only）へ戻します。
+3. 旧サーバーの PHP 版は切り替え後もしばらく停止せず残します。
