@@ -138,6 +138,8 @@ describe('キャッシュと GitHub 障害時の挙動', () => {
     const h = harness(pages);
     h.setFail(true);
     expect(await getAllReleases(h.deps, 6)).toEqual([]);
+    // 失敗直後のバックオフ(30秒)経過後は再取得して回復する
+    h.setNow(1_000_000 + 31_000);
     h.setFail(false);
     expect(await getAllReleases(h.deps, 6)).toHaveLength(1);
   });
@@ -305,5 +307,55 @@ describe('キャッシュと GitHub 障害時の挙動', () => {
     h.setFail(true);
     await expect(refreshCandidates(h.deps, { throwOnError: true })).rejects.toThrow();
     expect((await getAllReleases(h.deps, 6)).map((r) => r.version)).toEqual(['6.0.0']);
+  });
+
+  it('5分おきの Cron が動き続ければ 60 分経過しても別拠点の利用者リクエストは GitHub を叩かない(R2-M1)', async () => {
+    const kvMap = new Map<string, string>();
+    const kv: KvStore = {
+      async get(key) { return kvMap.get(key) ?? null; },
+      async put(key, value) { kvMap.set(key, value); },
+    };
+    const cron = harness(pages);
+    cron.deps.kv = kv;
+    let now = 1_000_000;
+    for (let step = 0; step <= 12; step++) {
+      cron.setNow(now + step * 5 * 60_000);
+      await refreshCandidates(cron.deps, { throwOnError: true });
+      // 別拠点(空の Cache API)からの利用者リクエスト
+      const edge = harness(pages);
+      edge.deps.kv = kv;
+      edge.setNow(now + step * 5 * 60_000 + 10_000);
+      expect((await getAllReleases(edge.deps, 6)).map((r) => r.version)).toEqual(['6.0.0']);
+      expect(edge.calls).toHaveLength(0);
+    }
+  });
+
+  it('拠点が 403 バックオフ中でも KV が新しくなっていれば新しい内容を返す(R2-M2)', async () => {
+    const kvMap = new Map<string, string>();
+    const kv: KvStore = {
+      async get(key) { return kvMap.get(key) ?? null; },
+      async put(key, value) { kvMap.set(key, value); },
+    };
+    const edge = harness(pages);
+    edge.deps.kv = kv;
+    await getAllReleases(edge.deps, 6);
+
+    // 35分後にエッジ側が 403 を受けてバックオフに入る
+    edge.setNow(1_000_000 + 35 * 60_000);
+    edge.deps.fetchFn = (async () =>
+      new Response('rate limit', { status: 403, headers: { 'retry-after': '1800' } })) as unknown as typeof fetch;
+    expect((await getAllReleases(edge.deps, 6)).map((r) => r.version)).toEqual(['6.0.0']);
+
+    // 別拠点の Cron が新バージョン v6.1.0 を KV へ反映
+    const updatedPages = [[ghRelease('v6.1.0', [ghAsset('PortalDots.zip')]), ...pages[0]]];
+    const cron = harness(updatedPages);
+    cron.deps.kv = kv;
+    cron.setNow(1_000_000 + 38 * 60_000);
+    kvMap.delete('backoff:v3');
+    await refreshCandidates(cron.deps);
+
+    // 元のエッジ拠点でも 120秒(edgeCachedAt) 経過後は KV の v6.1.0 をすぐ返す
+    edge.setNow(1_000_000 + 38 * 60_000 + 5_000);
+    expect((await getAllReleases(edge.deps, 6)).map((r) => r.version)).toEqual(['6.1.0', '6.0.0']);
   });
 });

@@ -4,19 +4,19 @@ const PER_PAGE = 100;
 const MAX_PAGES = 10;
 const ZIP_ASSET_NAME = 'PortalDots.zip';
 const ALLOWED_DOWNLOAD_PREFIX = 'https://github.com/portaldots/PortalDots/releases/download/';
-// エッジ Cache API の鮮度(秒)。KV からの読み出し回数を抑える
+// エッジ Cache API の鮮度(秒)。KV からの読み出し回数を抑える(edgeCachedAt 基準)
 const EDGE_FRESH_SECONDS = 120;
 // 通常リクエストで KV キャッシュをそのまま信頼する最大経過時間(秒)。
-// 5分間隔の Cron が正常に動いていれば、利用者リクエストは GitHub API を叩かない。
-// Cron 停止時のみ 30分超でオンデマンド再取得へフォールバックする。
+// 5分間隔の Cron が 9分30秒ごとに KV を更新するため、通常運用で利用者リクエストは GitHub API を叩かない。
 const KV_MAX_STALE_SECONDS = 30 * 60;
 // KV 未接続時(テスト・ローカル等)の鮮度(秒)
 const NO_KV_FRESH_SECONDS = 120;
-// GitHub 取得に失敗したあと、デフォルトの再試行待機秒数(403/429 ヘッダーがあればそちらを優先)
+// GitHub 取得に失敗したときのデフォルト再試行待機秒数(403/429 でヘッダーが無い場合は最低 60 秒)
 const DEFAULT_RETRY_SECONDS = 30;
-// 同じデータ(304 または内容同一)のときに KV の fetchedAt を更新する最小間隔(秒)
-// 1日最大 48 writes に抑え、無料枠(1,000 writes/日)に十分な余裕を残す
-const KV_TOUCH_MIN_SECONDS = 30 * 60;
+const RATE_LIMIT_DEFAULT_RETRY_SECONDS = 60;
+// 内容が同じときに KV の fetchedAt を更新する最小間隔(秒)。
+// 5分 Cron の数秒のズレを見込んで 9分30秒にし、30分上限に達する前に必ず更新されるようにする(約 144 writes/日)
+const KV_TOUCH_MIN_SECONDS = 9 * 60 + 30;
 // 期限切れでも GitHub 障害時に返せるよう、Cache API 側には長めに残す
 const RETAIN_SECONDS = 7 * 24 * 60 * 60;
 // GitHub API 1リクエストのタイムアウト(ms)
@@ -25,7 +25,9 @@ const GITHUB_TIMEOUT_MS = 8000;
 const MAX_FUTURE_SKEW_MS = 60_000;
 
 const CACHE_KEY = 'https://portaldots-releases.invalid/candidates/v3';
+const BACKOFF_CACHE_KEY = 'https://portaldots-releases.invalid/backoff/v3';
 const KV_KEY = 'candidates:v3';
+const KV_BACKOFF_KEY = 'backoff:v3';
 
 export interface Release {
   version: string;
@@ -59,6 +61,7 @@ export interface Deps {
 interface CachedRecord {
   candidates: Candidate[];
   fetchedAt: number;
+  edgeCachedAt?: number;
   etag?: string;
   singlePage?: boolean;
   retryAfter?: number;
@@ -81,10 +84,12 @@ interface GithubRelease {
 }
 
 class GithubFetchError extends Error {
+  status?: number;
   retryAfterMs?: number;
-  constructor(message: string, retryAfterMs?: number) {
+  constructor(message: string, status?: number, retryAfterMs?: number) {
     super(message);
     this.name = 'GithubFetchError';
+    this.status = status;
     this.retryAfterMs = retryAfterMs;
   }
 }
@@ -141,6 +146,9 @@ function parseRetryAfterMs(res: Response, now: number): number | undefined {
       return Math.min(resetSec * 1000 + 1000, now + 3600 * 1000);
     }
   }
+  if (res.status === 403 || res.status === 429) {
+    return now + RATE_LIMIT_DEFAULT_RETRY_SECONDS * 1000;
+  }
   return undefined;
 }
 
@@ -189,6 +197,7 @@ async function fetchCandidates(
     if (!res.ok) {
       throw new GithubFetchError(
         `GitHub API returned ${res.status}`,
+        res.status,
         parseRetryAfterMs(res, now),
       );
     }
@@ -272,6 +281,10 @@ function parseCachedRecord(raw: unknown, now: number): CachedRecord | null {
   return {
     candidates: rec.candidates,
     fetchedAt: rec.fetchedAt,
+    edgeCachedAt:
+      typeof rec.edgeCachedAt === 'number' && Number.isFinite(rec.edgeCachedAt)
+        ? rec.edgeCachedAt
+        : undefined,
     etag: typeof rec.etag === 'string' ? rec.etag : undefined,
     singlePage: Boolean(rec.singlePage),
     retryAfter:
@@ -303,6 +316,35 @@ async function readKv(deps: Deps, now: number): Promise<CachedRecord | null> {
   }
 }
 
+async function readBackoffUntil(deps: Deps, edgeRec: CachedRecord | null): Promise<number | undefined> {
+  let until = edgeRec?.retryAfter;
+  try {
+    const cached = await deps.cache.match(new Request(BACKOFF_CACHE_KEY));
+    if (cached) {
+      const parsed = (await cached.json()) as { retryAfter?: unknown };
+      if (typeof parsed.retryAfter === 'number' && Number.isFinite(parsed.retryAfter)) {
+        until = Math.max(until ?? 0, parsed.retryAfter);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  if (deps.kv) {
+    try {
+      const raw = await deps.kv.get(KV_BACKOFF_KEY, 'text');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { retryAfter?: unknown };
+        if (typeof parsed.retryAfter === 'number' && Number.isFinite(parsed.retryAfter)) {
+          until = Math.max(until ?? 0, parsed.retryAfter);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return until;
+}
+
 function schedule(deps: Deps, p: Promise<unknown>): Promise<void> | void {
   if (deps.waitUntil) {
     deps.waitUntil(p);
@@ -311,10 +353,11 @@ function schedule(deps: Deps, p: Promise<unknown>): Promise<void> | void {
   return p.then(() => undefined);
 }
 
-async function writeCacheApi(deps: Deps, record: CachedRecord): Promise<void> {
+async function writeCacheApi(deps: Deps, record: CachedRecord, now: number): Promise<void> {
+  const withEdgeTs: CachedRecord = { ...record, edgeCachedAt: now };
   const put = deps.cache.put(
     new Request(CACHE_KEY),
-    new Response(JSON.stringify(record), {
+    new Response(JSON.stringify(withEdgeTs), {
       headers: {
         'Content-Type': 'application/json',
         'Cache-Control': `public, max-age=${RETAIN_SECONDS}`,
@@ -325,9 +368,39 @@ async function writeCacheApi(deps: Deps, record: CachedRecord): Promise<void> {
   await schedule(deps, put);
 }
 
-async function writeKv(deps: Deps, record: CachedRecord): Promise<void> {
+async function writeBackoff(deps: Deps, retryAfter: number, shareAcrossPops: boolean): Promise<void> {
+  const payload = JSON.stringify({ retryAfter });
+  const putEdge = deps.cache.put(
+    new Request(BACKOFF_CACHE_KEY),
+    new Response(payload, {
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'public, max-age=3600',
+      },
+    }),
+  );
+  await schedule(deps, putEdge);
+  if (shareAcrossPops && deps.kv) {
+    const putKv = deps.kv.put(KV_BACKOFF_KEY, payload).catch((e) => {
+      console.error('failed to write backoff to KV', e);
+    });
+    await schedule(deps, putKv);
+  }
+}
+
+async function writeKv(deps: Deps, record: CachedRecord, throwOnError: boolean): Promise<void> {
   if (!deps.kv) return;
-  const put = deps.kv.put(KV_KEY, JSON.stringify(record)).catch((e) => {
+  const clean: CachedRecord = {
+    candidates: record.candidates,
+    fetchedAt: record.fetchedAt,
+    etag: record.etag,
+    singlePage: record.singlePage,
+  };
+  if (throwOnError) {
+    await deps.kv.put(KV_KEY, JSON.stringify(clean));
+    return;
+  }
+  const put = deps.kv.put(KV_KEY, JSON.stringify(clean)).catch((e) => {
     console.error('failed to write releases to KV', e);
   });
   await schedule(deps, put);
@@ -344,14 +417,18 @@ function candidatesEqual(a: Candidate[], b: Candidate[]): boolean {
 
 async function fetchAndStore(
   deps: Deps,
-  stale: CachedRecord | null,
+  edgeRec: CachedRecord | null,
   kvRec: CachedRecord | null,
   now: number,
   throwOnError: boolean,
 ): Promise<Candidate[]> {
-  // バックオフ期限内なら GitHub API を叩かず直前のキャッシュを返す
-  if (stale?.retryAfter && now < stale.retryAfter) {
-    return stale.candidates;
+  const stale = pickFresher(edgeRec, kvRec);
+  const backoffUntil = await readBackoffUntil(deps, edgeRec);
+  if (backoffUntil && now < backoffUntil) {
+    if (throwOnError && (!stale || now - stale.fetchedAt > 60 * 60 * 1000)) {
+      throw new GithubFetchError('GitHub API refresh deferred due to active rate-limit backoff');
+    }
+    return stale ? stale.candidates : [];
   }
 
   try {
@@ -362,57 +439,58 @@ async function fetchAndStore(
       etag: fresh.etag,
       singlePage: fresh.singlePage,
     };
-    await writeCacheApi(deps, record);
+    await writeCacheApi(deps, record, now);
 
-    const changed =
-      !kvRec ||
-      (!fresh.notModified && !candidatesEqual(fresh.candidates, kvRec.candidates));
+    // 内容が変わっていれば 304 判定に関係なく KV へ必ず書く(前回の KV 書き込み失敗からの回復)
+    const changed = !kvRec || !candidatesEqual(fresh.candidates, kvRec.candidates);
     const touchDue = !kvRec || now - kvRec.fetchedAt >= KV_TOUCH_MIN_SECONDS * 1000;
     if (changed || touchDue) {
-      await writeKv(deps, record);
+      await writeKv(deps, record, throwOnError);
     }
     return fresh.candidates;
   } catch (e) {
     console.error('failed to fetch releases from GitHub', e);
+    const isRateLimit = e instanceof GithubFetchError && (e.status === 403 || e.status === 429);
     const retryAfter =
       e instanceof GithubFetchError && e.retryAfterMs
         ? e.retryAfterMs
         : now + DEFAULT_RETRY_SECONDS * 1000;
     if (stale) {
-      // 実際の取得時刻 fetchedAt は保持し、retryAfter だけ別に記録する
-      await writeCacheApi(deps, { ...stale, retryAfter });
-      if (throwOnError) throw e;
-      return stale.candidates;
+      await writeCacheApi(deps, { ...stale, retryAfter }, now);
+    }
+    if (isRateLimit) {
+      await writeBackoff(deps, retryAfter, true);
+    } else if (!stale) {
+      await writeBackoff(deps, retryAfter, false);
     }
     if (throwOnError) throw e;
-    return [];
+    return stale ? stale.candidates : [];
   }
 }
 
 export async function refreshCandidates(deps: Deps, options?: { throwOnError?: boolean }): Promise<Candidate[]> {
   const now = (deps.now ?? Date.now)();
   const [edgeRec, kvRec] = await Promise.all([readCacheApi(deps, now), readKv(deps, now)]);
-  const stale = pickFresher(edgeRec, kvRec);
-  return fetchAndStore(deps, stale, kvRec, now, Boolean(options?.throwOnError));
+  return fetchAndStore(deps, edgeRec, kvRec, now, Boolean(options?.throwOnError));
 }
 
 async function loadCandidates(deps: Deps): Promise<Candidate[]> {
   const now = (deps.now ?? Date.now)();
   const edgeRec = await readCacheApi(deps, now);
   const edgeFreshSeconds = deps.kv ? EDGE_FRESH_SECONDS : NO_KV_FRESH_SECONDS;
+  const edgeAgeBase = deps.kv ? (edgeRec?.edgeCachedAt ?? edgeRec?.fetchedAt ?? 0) : (edgeRec?.fetchedAt ?? 0);
 
-  if (edgeRec && (now - edgeRec.fetchedAt < edgeFreshSeconds * 1000 || (edgeRec.retryAfter && now < edgeRec.retryAfter))) {
+  if (edgeRec && now - edgeAgeBase < edgeFreshSeconds * 1000) {
     return edgeRec.candidates;
   }
 
   const kvRec = await readKv(deps, now);
   if (kvRec && now - kvRec.fetchedAt < KV_MAX_STALE_SECONDS * 1000) {
-    await writeCacheApi(deps, kvRec);
+    await writeCacheApi(deps, kvRec, now);
     return kvRec.candidates;
   }
 
-  const stale = pickFresher(edgeRec, kvRec);
-  return fetchAndStore(deps, stale, kvRec, now, false);
+  return fetchAndStore(deps, edgeRec, kvRec, now, false);
 }
 
 // 指定メジャーバージョンのリリースを、バージョン降順で返す
