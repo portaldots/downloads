@@ -3,12 +3,16 @@ import { fullVersion, parseVersion, spaceship, versionCompare } from './version'
 const PER_PAGE = 100;
 const MAX_PAGES = 10;
 const ZIP_ASSET_NAME = 'PortalDots.zip';
+// キャッシュの有効期間(秒)。KV + ETag(304) により未認証 GitHub API でもレート制限に掛からない
 const FRESH_SECONDS = 120;
-// 期限切れでも GitHub 障害時に返せるよう、Cache API 側には長めに残す
 // GitHub 取得に失敗したあと、次に再取得を試すまでの秒数
 const RETRY_SECONDS = 30;
+// KV への 304 メタデータ書き込み間隔(秒)。無料枠 1,000 writes/日を余裕で下回るよう抑制する
+const KV_TOUCH_MIN_SECONDS = 300;
+// 期限切れでも GitHub 障害時に返せるよう、Cache API 側には長めに残す
 const RETAIN_SECONDS = 7 * 24 * 60 * 60;
-const CACHE_KEY = 'https://portaldots-releases.invalid/candidates/v1';
+const CACHE_KEY = 'https://portaldots-releases.invalid/candidates/v2';
+const KV_KEY = 'candidates:v2';
 
 export interface Release {
   version: string;
@@ -25,12 +29,25 @@ export interface Candidate {
   prerelease: boolean;
 }
 
+export interface KvStore {
+  get(key: string, type: 'text'): Promise<string | null>;
+  put(key: string, value: string): Promise<void>;
+}
+
 export interface Deps {
   fetchFn: typeof fetch;
   cache: Cache;
+  kv?: KvStore;
   githubToken?: string;
   waitUntil?: (p: Promise<unknown>) => void;
   now?: () => number;
+}
+
+interface CachedRecord {
+  candidates: Candidate[];
+  fetchedAt: number;
+  etag?: string;
+  singlePage?: boolean;
 }
 
 interface GithubAsset {
@@ -62,19 +79,49 @@ function toIso8601(value: string | null, now: number): string {
   return date.toISOString().replace(/\.\d{3}Z$/, '+00:00');
 }
 
-async function fetchCandidates(deps: Deps): Promise<Candidate[]> {
+interface FetchResult {
+  candidates: Candidate[];
+  etag?: string;
+  singlePage: boolean;
+  notModified: boolean;
+}
+
+async function fetchCandidates(deps: Deps, stale: CachedRecord | null): Promise<FetchResult> {
   const result: Candidate[] = [];
-  const headers: Record<string, string> = {
+  const baseHeaders: Record<string, string> = {
     Accept: 'application/vnd.github+json',
     'User-Agent': 'portaldots-releases-worker',
     'X-GitHub-Api-Version': '2022-11-28',
   };
-  if (deps.githubToken) headers.Authorization = `Bearer ${deps.githubToken}`;
+  if (deps.githubToken) baseHeaders.Authorization = `Bearer ${deps.githubToken}`;
+
+  let firstPageEtag: string | undefined;
+  let pagesFetched = 0;
 
   for (let page = 1; page <= MAX_PAGES; page++) {
     const url = `https://api.github.com/repos/portaldots/PortalDots/releases?per_page=${PER_PAGE}&page=${page}`;
+    const headers: Record<string, string> = { ...baseHeaders };
+    // 1ページ完結の直前キャッシュに ETag があれば条件付きリクエストを送る(304 は GitHub レート制限を消費しない)
+    if (page === 1 && stale?.singlePage && stale.etag) {
+      headers['If-None-Match'] = stale.etag;
+    }
+
     const res = await deps.fetchFn(url, { headers });
+    if (page === 1 && res.status === 304 && stale) {
+      return {
+        candidates: stale.candidates,
+        etag: res.headers.get('ETag') ?? stale.etag,
+        singlePage: true,
+        notModified: true,
+      };
+    }
     if (!res.ok) throw new Error(`GitHub API returned ${res.status}`);
+
+    if (page === 1) {
+      firstPageEtag = res.headers.get('ETag') ?? undefined;
+    }
+    pagesFetched += 1;
+
     const releases = (await res.json()) as unknown;
     if (!Array.isArray(releases)) throw new Error('GitHub API returned a non-array');
 
@@ -97,48 +144,155 @@ async function fetchCandidates(deps: Deps): Promise<Candidate[]> {
     }
     if (releases.length < PER_PAGE) break;
   }
-  return result;
+
+  const singlePage = pagesFetched === 1;
+  return {
+    candidates: result,
+    etag: singlePage ? firstPageEtag : undefined,
+    singlePage,
+    notModified: false,
+  };
+}
+
+function parseCachedRecord(raw: unknown): CachedRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Partial<CachedRecord>;
+  if (!Array.isArray(rec.candidates) || typeof rec.fetchedAt !== 'number') return null;
+  return {
+    candidates: rec.candidates,
+    fetchedAt: rec.fetchedAt,
+    etag: typeof rec.etag === 'string' ? rec.etag : undefined,
+    singlePage: Boolean(rec.singlePage),
+  };
+}
+
+async function readCacheApi(deps: Deps): Promise<CachedRecord | null> {
+  try {
+    const cached = await deps.cache.match(new Request(CACHE_KEY));
+    if (!cached) return null;
+    return parseCachedRecord(await cached.json());
+  } catch {
+    return null;
+  }
+}
+
+async function readKv(deps: Deps): Promise<CachedRecord | null> {
+  if (!deps.kv) return null;
+  try {
+    const text = await deps.kv.get(KV_KEY, 'text');
+    if (!text) return null;
+    return parseCachedRecord(JSON.parse(text));
+  } catch (e) {
+    console.error('failed to read releases from KV', e);
+    return null;
+  }
+}
+
+function schedule(deps: Deps, p: Promise<unknown>): Promise<void> | void {
+  if (deps.waitUntil) {
+    deps.waitUntil(p);
+    return;
+  }
+  return p.then(() => undefined);
+}
+
+async function writeCacheApi(deps: Deps, record: CachedRecord): Promise<void> {
+  const put = deps.cache.put(
+    new Request(CACHE_KEY),
+    new Response(JSON.stringify(record), {
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': `public, max-age=${RETAIN_SECONDS}`,
+        'X-Fetched-At': String(record.fetchedAt),
+      },
+    }),
+  );
+  await schedule(deps, put);
+}
+
+async function writeKv(deps: Deps, record: CachedRecord): Promise<void> {
+  if (!deps.kv) return;
+  const put = deps.kv.put(KV_KEY, JSON.stringify(record)).catch((e) => {
+    console.error('failed to write releases to KV', e);
+  });
+  await schedule(deps, put);
+}
+
+export async function refreshCandidates(deps: Deps): Promise<Candidate[]> {
+  const now = (deps.now ?? Date.now)();
+  const [edgeRec, kvRec] = await Promise.all([readCacheApi(deps), readKv(deps)]);
+  const stale =
+    edgeRec && kvRec ? (edgeRec.fetchedAt >= kvRec.fetchedAt ? edgeRec : kvRec) : (edgeRec ?? kvRec);
+
+  try {
+    const fresh = await fetchCandidates(deps, stale);
+    const record: CachedRecord = {
+      candidates: fresh.candidates,
+      fetchedAt: now,
+      etag: fresh.etag,
+      singlePage: fresh.singlePage,
+    };
+    await writeCacheApi(deps, record);
+    const kvShouldWrite =
+      !fresh.notModified || !kvRec || now - kvRec.fetchedAt >= KV_TOUCH_MIN_SECONDS * 1000;
+    if (kvShouldWrite) {
+      await writeKv(deps, record);
+    }
+    return fresh.candidates;
+  } catch (e) {
+    console.error('failed to fetch releases from GitHub', e);
+    if (stale) {
+      const backoffRecord: CachedRecord = {
+        ...stale,
+        fetchedAt: now - (FRESH_SECONDS - RETRY_SECONDS) * 1000,
+      };
+      await writeCacheApi(deps, backoffRecord);
+      return stale.candidates;
+    }
+    return [];
+  }
 }
 
 async function loadCandidates(deps: Deps): Promise<Candidate[]> {
   const now = (deps.now ?? Date.now)();
-  const cacheRequest = new Request(CACHE_KEY);
-  const cached = await deps.cache.match(cacheRequest);
-  let stale: Candidate[] | null = null;
-
-  if (cached) {
-    const fetchedAt = Number(cached.headers.get('X-Fetched-At') ?? 0);
-    const data = (await cached.json()) as Candidate[];
-    if (now - fetchedAt < FRESH_SECONDS * 1000) return data;
-    stale = data;
+  const edgeRec = await readCacheApi(deps);
+  if (edgeRec && now - edgeRec.fetchedAt < FRESH_SECONDS * 1000) {
+    return edgeRec.candidates;
   }
 
-  const store = (data: Candidate[], fetchedAt: number) => {
-    const put = deps.cache.put(
-      cacheRequest,
-      new Response(JSON.stringify(data), {
-        headers: {
-          'Content-Type': 'application/json',
-          'Cache-Control': `public, max-age=${RETAIN_SECONDS}`,
-          'X-Fetched-At': String(fetchedAt),
-        },
-      }),
-    );
-    if (deps.waitUntil) deps.waitUntil(put);
-    else return put;
-  };
+  const kvRec = await readKv(deps);
+  if (kvRec && now - kvRec.fetchedAt < FRESH_SECONDS * 1000) {
+    await writeCacheApi(deps, kvRec);
+    return kvRec.candidates;
+  }
+
+  const stale =
+    edgeRec && kvRec ? (edgeRec.fetchedAt >= kvRec.fetchedAt ? edgeRec : kvRec) : (edgeRec ?? kvRec);
 
   try {
-    const fresh = await fetchCandidates(deps);
-    await store(fresh, now);
-    return fresh;
+    const fresh = await fetchCandidates(deps, stale);
+    const record: CachedRecord = {
+      candidates: fresh.candidates,
+      fetchedAt: now,
+      etag: fresh.etag,
+      singlePage: fresh.singlePage,
+    };
+    await writeCacheApi(deps, record);
+    const kvShouldWrite =
+      !fresh.notModified || !kvRec || now - kvRec.fetchedAt >= KV_TOUCH_MIN_SECONDS * 1000;
+    if (kvShouldWrite) {
+      await writeKv(deps, record);
+    }
+    return fresh.candidates;
   } catch (e) {
     console.error('failed to fetch releases from GitHub', e);
-    // GitHub 障害時は期限切れでもキャッシュを返す。なければ空
     if (stale) {
       // 障害中に毎リクエスト GitHub を叩かないよう、RETRY_SECONDS 後まで再取得を待つ
-      await store(stale, now - (FRESH_SECONDS - RETRY_SECONDS) * 1000);
-      return stale;
+      await writeCacheApi(deps, {
+        ...stale,
+        fetchedAt: now - (FRESH_SECONDS - RETRY_SECONDS) * 1000,
+      });
+      return stale.candidates;
     }
     return [];
   }

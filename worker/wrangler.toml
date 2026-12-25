@@ -1,6 +1,19 @@
 name = "portaldots-releases"
 main = "src/index.ts"
-compatibility_date = "2026-09-01"
+compatibility_date = "2026-12-25"
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+[triggers]
+crons = ["*/10 * * * *"]
+
+[[kv_namespaces]]
+binding = "RELEASES_KV"
+id = "7c81d08c733a40ff9f822398ad9004a2"
 
 # カスタムドメインで公開する場合は、デプロイ前に下記のように routes を追加する。
 # 詳しい手順は README.md を参照。
@@ -8,5 +21,6 @@ compatibility_date = "2026-09-01"
 #   { pattern = "releases.portaldots.com", custom_domain = true }
 # ]
 
-# GitHub API の認証用 token は Secret として登録する(ここには書かない)。
+# GitHub API の認証用 token は不要(ETag 条件付き取得 + KV キャッシュで無料枠・未認証で動作)。
+# 必要に応じて Secret として登録することもできる:
 #   npx wrangler secret put GITHUB_TOKEN

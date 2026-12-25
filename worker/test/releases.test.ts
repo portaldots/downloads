@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getAllReleases } from '../src/releases';
+import { getAllReleases, refreshCandidates, type KvStore } from '../src/releases';
 import { ghAsset, ghRelease, harness } from './helpers';
 
 describe('getAllReleases (ReleaseInfoServiceTest 相当)', () => {
@@ -159,5 +159,67 @@ describe('キャッシュと GitHub 障害時の挙動', () => {
     const without = harness(pages);
     await getAllReleases(without.deps, 6);
     expect(without.calls[0].headers.Authorization).toBeUndefined();
+  });
+
+  it('ETag を保存し、期限切れ後は If-None-Match を送って 304 ならキャッシュを再利用する', async () => {
+    const h = harness(pages);
+    let callCount = 0;
+    const orig = h.deps.fetchFn;
+    h.deps.fetchFn = (async (input: string, init?: RequestInit) => {
+      callCount += 1;
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      h.calls.push({ url: String(input), headers: hdrs });
+      if (callCount === 1) {
+        return new Response(JSON.stringify(pages[0]), {
+          status: 200,
+          headers: { ETag: '"etag-v1"' },
+        });
+      }
+      if (hdrs['If-None-Match'] === '"etag-v1"') {
+        return new Response(null, { status: 304, headers: { ETag: '"etag-v1"' } });
+      }
+      return orig(input, init);
+    }) as unknown as typeof fetch;
+
+    expect((await getAllReleases(h.deps, 6)).map((r) => r.version)).toEqual(['6.0.0']);
+    h.setNow(1_000_000 + 121_000);
+    expect((await getAllReleases(h.deps, 6)).map((r) => r.version)).toEqual(['6.0.0']);
+    expect(h.calls[1].headers['If-None-Match']).toBe('"etag-v1"');
+  });
+
+  it('Cache API が空でも KV に新鮮なキャッシュがあれば GitHub を叩かずに返す', async () => {
+    const kvMap = new Map<string, string>();
+    const kv: KvStore = {
+      async get(key) { return kvMap.get(key) ?? null; },
+      async put(key, value) { kvMap.set(key, value); },
+    };
+    const h1 = harness(pages);
+    h1.deps.kv = kv;
+    await refreshCandidates(h1.deps);
+    expect(h1.calls).toHaveLength(1);
+
+    // 別のエッジ POP(Cache API が空)を想定
+    const h2 = harness(pages);
+    h2.deps.kv = kv;
+    h2.setNow(1_000_000 + 60_000);
+    expect((await getAllReleases(h2.deps, 6)).map((r) => r.version)).toEqual(['6.0.0']);
+    expect(h2.calls).toHaveLength(0);
+  });
+
+  it('GitHub 障害時に Cache API が空でも KV の期限切れキャッシュをフォールバック返却する', async () => {
+    const kvMap = new Map<string, string>();
+    const kv: KvStore = {
+      async get(key) { return kvMap.get(key) ?? null; },
+      async put(key, value) { kvMap.set(key, value); },
+    };
+    const h1 = harness(pages);
+    h1.deps.kv = kv;
+    await refreshCandidates(h1.deps);
+
+    const h2 = harness(pages);
+    h2.deps.kv = kv;
+    h2.setNow(1_000_000 + 10 * 60_000);
+    h2.setFail(true);
+    expect((await getAllReleases(h2.deps, 6)).map((r) => r.version)).toEqual(['6.0.0']);
   });
 });
