@@ -14,6 +14,10 @@ const NO_KV_FRESH_SECONDS = 120;
 // GitHub 取得に失敗したときのデフォルト再試行待機秒数(403/429 でヘッダーが無い場合は最低 60 秒)
 const DEFAULT_RETRY_SECONDS = 30;
 const RATE_LIMIT_DEFAULT_RETRY_SECONDS = 60;
+// KV にバックオフを共有する最小待機秒数(KV 伝播より短い 5 分以下は拠点内 Cache API のみに留める)
+const KV_BACKOFF_MIN_SECONDS = 5 * 60;
+// バックオフの最大許容時間(ms: 1時間 + 時計ズレ)
+const MAX_BACKOFF_MS = 3600 * 1000 + 60_000;
 // 内容が同じときに KV の fetchedAt を更新する最小間隔(秒)。
 // 5分 Cron の数秒のズレを見込んで 9分30秒にし、30分上限に達する前に必ず更新されるようにする(約 144 writes/日)
 const KV_TOUCH_MIN_SECONDS = 9 * 60 + 30;
@@ -282,13 +286,17 @@ function parseCachedRecord(raw: unknown, now: number): CachedRecord | null {
     candidates: rec.candidates,
     fetchedAt: rec.fetchedAt,
     edgeCachedAt:
-      typeof rec.edgeCachedAt === 'number' && Number.isFinite(rec.edgeCachedAt)
+      typeof rec.edgeCachedAt === 'number' &&
+      Number.isFinite(rec.edgeCachedAt) &&
+      rec.edgeCachedAt <= now + MAX_FUTURE_SKEW_MS
         ? rec.edgeCachedAt
         : undefined,
     etag: typeof rec.etag === 'string' ? rec.etag : undefined,
     singlePage: Boolean(rec.singlePage),
     retryAfter:
-      typeof rec.retryAfter === 'number' && Number.isFinite(rec.retryAfter)
+      typeof rec.retryAfter === 'number' &&
+      Number.isFinite(rec.retryAfter) &&
+      rec.retryAfter <= now + MAX_BACKOFF_MS
         ? rec.retryAfter
         : undefined,
   };
@@ -316,27 +324,46 @@ async function readKv(deps: Deps, now: number): Promise<CachedRecord | null> {
   }
 }
 
-async function readBackoffUntil(deps: Deps, edgeRec: CachedRecord | null): Promise<number | undefined> {
+function extractValidBackoff(raw: unknown, expectedAuth: boolean, now: number): number | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const parsed = raw as { retryAfter?: unknown; authenticated?: unknown };
+  if (typeof parsed.authenticated === 'boolean' && parsed.authenticated !== expectedAuth) {
+    return undefined;
+  }
+  if (
+    typeof parsed.retryAfter === 'number' &&
+    Number.isFinite(parsed.retryAfter) &&
+    parsed.retryAfter <= now + MAX_BACKOFF_MS
+  ) {
+    return parsed.retryAfter;
+  }
+  return undefined;
+}
+
+async function readBackoffUntil(
+  deps: Deps,
+  edgeRec: CachedRecord | null,
+  now: number,
+): Promise<number | undefined> {
+  const isAuth = Boolean(deps.githubToken);
   let until = edgeRec?.retryAfter;
   try {
     const cached = await deps.cache.match(new Request(BACKOFF_CACHE_KEY));
     if (cached) {
-      const parsed = (await cached.json()) as { retryAfter?: unknown };
-      if (typeof parsed.retryAfter === 'number' && Number.isFinite(parsed.retryAfter)) {
-        until = Math.max(until ?? 0, parsed.retryAfter);
-      }
+      const val = extractValidBackoff(await cached.json(), isAuth, now);
+      if (val) until = Math.max(until ?? 0, val);
     }
   } catch {
     // ignore
   }
-  if (deps.kv) {
+  // 認証あり(トークン単位で全拠点共有)のときだけ KV 共有バックオフを参照する。
+  // 認証なしの上限は送信元 IP ごとのため、別 IP の拠点・Cron まで止めない。
+  if (isAuth && deps.kv) {
     try {
       const raw = await deps.kv.get(KV_BACKOFF_KEY, 'text');
       if (raw) {
-        const parsed = JSON.parse(raw) as { retryAfter?: unknown };
-        if (typeof parsed.retryAfter === 'number' && Number.isFinite(parsed.retryAfter)) {
-          until = Math.max(until ?? 0, parsed.retryAfter);
-        }
+        const val = extractValidBackoff(JSON.parse(raw), isAuth, now);
+        if (val) until = Math.max(until ?? 0, val);
       }
     } catch {
       // ignore
@@ -368,8 +395,14 @@ async function writeCacheApi(deps: Deps, record: CachedRecord, now: number): Pro
   await schedule(deps, put);
 }
 
-async function writeBackoff(deps: Deps, retryAfter: number, shareAcrossPops: boolean): Promise<void> {
-  const payload = JSON.stringify({ retryAfter });
+async function writeBackoff(
+  deps: Deps,
+  retryAfter: number,
+  now: number,
+  shareAcrossPops: boolean,
+): Promise<void> {
+  const isAuth = Boolean(deps.githubToken);
+  const payload = JSON.stringify({ retryAfter, authenticated: isAuth });
   const putEdge = deps.cache.put(
     new Request(BACKOFF_CACHE_KEY),
     new Response(payload, {
@@ -380,7 +413,8 @@ async function writeBackoff(deps: Deps, retryAfter: number, shareAcrossPops: boo
     }),
   );
   await schedule(deps, putEdge);
-  if (shareAcrossPops && deps.kv) {
+  // 認証ありかつ 5 分超の待機だけ KV に共有する(未認証は IP 単位、5 分以下は KV 伝播より短いため)
+  if (shareAcrossPops && isAuth && deps.kv && retryAfter - now > KV_BACKOFF_MIN_SECONDS * 1000) {
     const putKv = deps.kv.put(KV_BACKOFF_KEY, payload).catch((e) => {
       console.error('failed to write backoff to KV', e);
     });
@@ -397,7 +431,12 @@ async function writeKv(deps: Deps, record: CachedRecord, throwOnError: boolean):
     singlePage: record.singlePage,
   };
   if (throwOnError) {
-    await deps.kv.put(KV_KEY, JSON.stringify(clean));
+    try {
+      await deps.kv.put(KV_KEY, JSON.stringify(clean));
+    } catch (e) {
+      console.error('failed to write releases to KV', e);
+      throw e;
+    }
     return;
   }
   const put = deps.kv.put(KV_KEY, JSON.stringify(clean)).catch((e) => {
@@ -423,31 +462,25 @@ async function fetchAndStore(
   throwOnError: boolean,
 ): Promise<Candidate[]> {
   const stale = pickFresher(edgeRec, kvRec);
-  const backoffUntil = await readBackoffUntil(deps, edgeRec);
+  const backoffUntil = await readBackoffUntil(deps, edgeRec, now);
   if (backoffUntil && now < backoffUntil) {
-    if (throwOnError && (!stale || now - stale.fetchedAt > 60 * 60 * 1000)) {
-      throw new GithubFetchError('GitHub API refresh deferred due to active rate-limit backoff');
+    if (throwOnError) {
+      console.warn('GitHub API refresh deferred due to rate-limit backoff until', new Date(backoffUntil).toISOString());
+      if (!stale || now - stale.fetchedAt > 60 * 60 * 1000) {
+        throw new GithubFetchError('GitHub API refresh deferred due to active rate-limit backoff');
+      }
+      return stale.candidates;
+    }
+    // 待機中の利用者リクエストで KV を毎回読まないよう Cache API の edgeCachedAt を更新しておく
+    if (stale) {
+      await writeCacheApi(deps, { ...stale, retryAfter: backoffUntil }, now);
     }
     return stale ? stale.candidates : [];
   }
 
+  let fresh: FetchResult;
   try {
-    const fresh = await fetchCandidates(deps, stale, now);
-    const record: CachedRecord = {
-      candidates: fresh.candidates,
-      fetchedAt: now,
-      etag: fresh.etag,
-      singlePage: fresh.singlePage,
-    };
-    await writeCacheApi(deps, record, now);
-
-    // 内容が変わっていれば 304 判定に関係なく KV へ必ず書く(前回の KV 書き込み失敗からの回復)
-    const changed = !kvRec || !candidatesEqual(fresh.candidates, kvRec.candidates);
-    const touchDue = !kvRec || now - kvRec.fetchedAt >= KV_TOUCH_MIN_SECONDS * 1000;
-    if (changed || touchDue) {
-      await writeKv(deps, record, throwOnError);
-    }
-    return fresh.candidates;
+    fresh = await fetchCandidates(deps, stale, now);
   } catch (e) {
     console.error('failed to fetch releases from GitHub', e);
     const isRateLimit = e instanceof GithubFetchError && (e.status === 403 || e.status === 429);
@@ -459,13 +492,29 @@ async function fetchAndStore(
       await writeCacheApi(deps, { ...stale, retryAfter }, now);
     }
     if (isRateLimit) {
-      await writeBackoff(deps, retryAfter, true);
+      await writeBackoff(deps, retryAfter, now, true);
     } else if (!stale) {
-      await writeBackoff(deps, retryAfter, false);
+      await writeBackoff(deps, retryAfter, now, false);
     }
     if (throwOnError) throw e;
     return stale ? stale.candidates : [];
   }
+
+  const record: CachedRecord = {
+    candidates: fresh.candidates,
+    fetchedAt: now,
+    etag: fresh.etag,
+    singlePage: fresh.singlePage,
+  };
+  await writeCacheApi(deps, record, now);
+
+  // 内容が変わっていれば 304 判定に関係なく KV へ必ず書く(前回の KV 書き込み失敗からの回復)
+  const changed = !kvRec || !candidatesEqual(fresh.candidates, kvRec.candidates);
+  const touchDue = !kvRec || now - kvRec.fetchedAt >= KV_TOUCH_MIN_SECONDS * 1000;
+  if (changed || touchDue) {
+    await writeKv(deps, record, throwOnError);
+  }
+  return fresh.candidates;
 }
 
 export async function refreshCandidates(deps: Deps, options?: { throwOnError?: boolean }): Promise<Candidate[]> {
