@@ -1,6 +1,13 @@
 name = "portaldots-releases"
 main = "src/index.ts"
 compatibility_date = "2026-12-25"
+# 本番カスタムドメイン設定（workers.dev の重複露出を防ぐため両方 false）。
+# 詳しい手順は README.md を参照。
+workers_dev = false
+preview_urls = false
+routes = [
+  { pattern = "releases.portaldots.com", custom_domain = true }
+]
 
 [observability]
 enabled = true
@@ -15,16 +22,7 @@ crons = ["*/5 * * * *"]
 binding = "RELEASES_KV"
 id = "7c81d08c733a40ff9f822398ad9004a2"
 
-# 本番カスタムドメインで公開する場合は、デプロイ前に下記を有効化する。
-# workers_dev = false と preview_urls = false を同時に指定し、workers.dev の重複露出を防ぐ。
-# 詳しい手順は README.md を参照。
-# workers_dev = false
-# preview_urls = false
-# routes = [
-#   { pattern = "releases.portaldots.com", custom_domain = true }
-# ]
-
 # 未認証でも Cron 主導 + KV キャッシュで動作するが、GitHub API の未認証 304 は
 # プライマリレート制限の対象外になる保証がなく共有 IP 枠(60回/時)の影響を受ける。
-# 本番運用では読み取り専用の fine-grained token を Secret に登録することを推奨する:
+# 本番運用では読み取り専用の fine-grained token を Secret に登録する(必須):
 #   npx wrangler secret put GITHUB_TOKEN
