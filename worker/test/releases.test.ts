@@ -84,7 +84,7 @@ describe('絞り込みとソート', () => {
     expect(await getAllReleases(h.deps, 99)).toEqual([]);
   });
 
-  it('JSON の形式(キーと published_at)が PHP 版と同じ', async () => {
+  it('JSON に必要なキーと ISO 8601 (+00:00) 形式の published_at が含まれる', async () => {
     const h = harness(pages);
     const [r] = await getAllReleases(h.deps, 5);
     expect(Object.keys(r)).toEqual(['version', 'published_at', 'html_url', 'browser_download_url', 'size', 'body']);
@@ -318,7 +318,7 @@ describe('キャッシュと GitHub 障害時の挙動', () => {
     const cron = harness(pages);
     cron.deps.kv = kv;
     const base = 1_000_000;
-    // 0, 5, 10, 15, 20, 25 分、および 29分55秒(旧30分設定なら KV 未更新で落ちる時刻)
+    // 0, 5, 10, 15, 20, 25 分、および 29分55秒（KV の 30 分鮮度上限直前）
     const cronOffsetsMs = [0, 5, 10, 15, 20, 25].map((m) => m * 60_000);
     cronOffsetsMs.push(29 * 60_000 + 55_000);
     for (const offset of cronOffsetsMs) {

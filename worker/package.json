@@ -2,7 +2,7 @@
   "name": "portaldots-releases",
   "version": "1.0.0",
   "private": true,
-  "description": "PortalDots リリース情報サーバー (Cloudflare Workers 版)",
+  "description": "PortalDots リリース情報サーバー",
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
