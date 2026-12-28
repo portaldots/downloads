@@ -52,13 +52,13 @@ ${items}
 `;
 }
 
-// PHP の $request->input() と同様、同名パラメータが複数あれば最後の値を使う
+// 同名クエリパラメータが複数あれば最後の値を使う
 function param(url: URL, name: string): string | null {
   const all = url.searchParams.getAll(name);
   return all.length ? all[all.length - 1] : null;
 }
 
-// empty() が真になる 0 / null は 404 扱い
+// 0 または整数として解釈できない値は 404 扱い
 function majorParam(url: URL, name: string): number | null {
   const v = filterInt(param(url, name));
   return v === null || v === 0 ? null : v;
